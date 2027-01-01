@@ -28,7 +28,7 @@ window.ROOM_DATA = {
       "ar": "NOMO OS",
       "en": "NOMO OS"
     },
-    "osVersion": "1.1",
+    "osVersion": "1.2",
     "name": {
       "ar": "نجلاء عودة",
       "en": "Najla Odeh"

@@ -104,6 +104,28 @@ document.documentElement.setAttribute('data-theme',dark?'dark':'light');}catch(e
   #curtainKeyBtn svg{width:24px;height:24px}
   #curtainKeyBtn:focus-visible{opacity:1;pointer-events:auto;border-color:var(--accent);color:var(--accent)}
   body.not-entered #curtainKeyBtn{display:none}
+  /* muted state must be unmistakable (a saved mute from an older visit
+     should never look like sound is on) */
+  #soundBtn[aria-pressed="false"]{color:#b3261e;border-color:#b3261e;
+    background:color-mix(in srgb,#b3261e 12%,var(--chip))}
+  [data-theme="dark"] #soundBtn[aria-pressed="false"]{color:#ff9d94;border-color:#ff9d94;
+    background:color-mix(in srgb,#ff9d94 14%,var(--chip))}
+  /* touch-only pan arrows: a discoverability hint at the screen edges,
+     same circular chip style; they vanish after the first real swipe */
+  .pan-arrow{position:fixed;z-index:19;top:57%;width:2.75rem;height:2.75rem;border-radius:50%;
+    background:var(--chip);border:1px solid var(--line);box-shadow:var(--shadow);color:var(--ink);
+    display:none;align-items:center;justify-content:center;opacity:.92;touch-action:manipulation;
+    -webkit-tap-highlight-color:transparent}
+  .pan-arrow svg{width:22px;height:22px}
+  #panLeft{left:.55rem} #panRight{right:.55rem}
+  @media (pointer:coarse){
+    body:not(.not-entered):not(.swiped) .pan-arrow{display:flex}
+  }
+  /* build version, visible on the door so a fresh upload is confirmable */
+  .version-chip{position:absolute;z-index:3;inset-inline-end:.8rem;
+    bottom:max(.8rem,env(safe-area-inset-bottom,0px));background:rgba(20,26,22,.55);color:#f4ead2;
+    border:1px solid rgba(244,234,210,.35);border-radius:999px;padding:.18rem .6rem;
+    font-size:.72rem;font-weight:700;letter-spacing:.04em;direction:ltr}
 
   #tooltip{position:fixed;z-index:30;pointer-events:none;background:var(--ink);color:var(--panel);
     border-radius:10px;padding:.4rem .7rem;font-size:.8rem;font-weight:600;opacity:0;
@@ -418,7 +440,14 @@ document.documentElement.setAttribute('data-theme',dark?'dark':'light');}catch(e
   <div class="welcome-sign" lang="en" dir="ltr">Welcome</div>
   <div class="door-mat" aria-hidden="true"></div>
   <p class="door-hint" id="doorHint"></p>
+  <span class="version-chip" id="versionChip">CV Room v1.2</span>
 </div>
+<button class="pan-arrow" id="panLeft" type="button" aria-label="Look left">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+</button>
+<button class="pan-arrow" id="panRight" type="button" aria-label="Look right">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+</button>
 <div class="visually-hidden" id="liveRegion" aria-live="polite"></div>
 <noscript><style>#doorScene{display:none}body.not-entered .dock{opacity:1;pointer-events:auto}</style></noscript>
 <div id="cursorRing" aria-hidden="true"></div>
@@ -477,8 +506,8 @@ document.documentElement.setAttribute('data-theme',dark?'dark':'light');}catch(e
   </div>
 </div>
 
-<script src="assets/three.min.js"></script>
-<script src="assets/portfolio-data.js"></script>
+<script src="assets/three.min.js?v=1.2"></script>
+<script src="assets/portfolio-data.js?v=1.2"></script>
 <script>
 (function(){
 "use strict";
@@ -516,12 +545,75 @@ function effectiveTheme(){
 }
 
 /* ================= sound =================
-   Mobile browsers only let audio start inside a user gesture, and iOS
-   can leave the context 'suspended'/'interrupted' until it is resumed
-   from a tap. So: create + resume the context on every pointerdown /
-   touchend (cheap once running), play a silent sample to unlock iOS,
-   and keep the level high enough for a phone speaker. A saved mute
-   choice is respected: nothing is created or played while muted. */
+   Real audio files live in assets/audio/ (entry chime, open, close,
+   tap, lamp, knock, curtain) and are part of the uploaded site — the
+   sound does not depend on code-generated tones. Mobile browsers only
+   let audio start inside a user gesture, so every file is unlocked
+   inside the first tap (played once at zero volume, then rewound);
+   after that, playing from any tap handler — including the door
+   double-tap — is allowed, even slightly delayed. Files are mastered
+   near full level so they are clearly audible on a phone speaker.
+   A WebAudio tone remains only as a fallback if a file fails to load.
+   Sound is ON by default; a saved mute choice is respected and the
+   toggle shows the muted state in red. */
+var SOUND_FILES = {
+  entry:'assets/audio/entry.mp3?v=1.2',
+  open:'assets/audio/open.mp3?v=1.2',
+  close:'assets/audio/close.mp3?v=1.2',
+  tap:'assets/audio/tap.mp3?v=1.2',
+  lamp:'assets/audio/lamp.mp3?v=1.2',
+  knock:'assets/audio/knock.mp3?v=1.2',
+  curtain:'assets/audio/curtain.mp3?v=1.2'
+};
+var soundEls = {}, soundUnlocked = false, soundFileFailed = {}, soundIntent = {};
+Object.keys(SOUND_FILES).forEach(function(name){
+  try{
+    var a = new Audio(SOUND_FILES[name]);
+    a.preload = 'auto'; a.volume = 0.95;
+    a.addEventListener('error', function(){ soundFileFailed[name] = true; });
+    soundEls[name] = a;
+  }catch(e){ soundFileFailed[name] = true; }
+});
+function unlockAudio(){
+  if(soundUnlocked || !state.sound) return;
+  soundUnlocked = true;
+  Object.keys(soundEls).forEach(function(name){
+    var a = soundEls[name], token = soundIntent[name] || 0;
+    try{
+      a.volume = 0;
+      var p = a.play();
+      var settle = function(){
+        /* never pause a sound the visitor actually asked for in the
+           same gesture (e.g. the knock on the very first tap) */
+        if((soundIntent[name] || 0) !== token){ a.volume = 0.95; return; }
+        try{ a.pause(); a.currentTime = 0; }catch(e){}
+        a.volume = 0.95;
+      };
+      if(p && p.then) p.then(settle, settle); else settle();
+    }catch(e){ a.volume = 0.95; }
+  });
+  ensureAudio(); /* also warm the fallback context inside the gesture */
+}
+document.addEventListener('pointerdown', unlockAudio, { capture:true });
+document.addEventListener('touchend', unlockAudio, { capture:true, passive:true });
+document.addEventListener('click', unlockAudio, { capture:true });
+function playSound(name){
+  if(!state.sound) return;
+  unlockAudio();
+  soundIntent[name] = (soundIntent[name] || 0) + 1;
+  var a = soundEls[name];
+  if(a && !soundFileFailed[name]){
+    try{
+      a.volume = 0.95;
+      if(!a.paused) a.currentTime = 0;
+      var p = a.play();
+      if(p && p.catch) p.catch(function(){ soundFileFailed[name] = true; blipFallback(name); });
+      return;
+    }catch(e){ soundFileFailed[name] = true; }
+  }
+  blipFallback(name);
+}
+/* ---- WebAudio fallback (only if an audio file cannot play) ---- */
 var audioCtx = null, masterGain = null;
 function ensureAudio(){
   if(!state.sound) return null;
@@ -541,16 +633,6 @@ function ensureAudio(){
     return audioCtx;
   }catch(e){ return null; }
 }
-function unlockAudio(){
-  var ctx = ensureAudio();
-  if(!ctx) return;
-  try{
-    var b = ctx.createBuffer(1, 1, 22050), s = ctx.createBufferSource();
-    s.buffer = b; s.connect(masterGain || ctx.destination); s.start(0);
-  }catch(e){}
-}
-document.addEventListener('pointerdown', unlockAudio, { capture:true });
-document.addEventListener('touchend', unlockAudio, { capture:true, passive:true });
 document.addEventListener('visibilitychange', function(){
   if(!document.hidden && audioCtx && state.sound && audioCtx.state !== 'running'){
     var p = audioCtx.resume(); if(p && p.catch) p.catch(function(){});
@@ -561,9 +643,7 @@ function blip(freq, dur, gain){
   if(!ctx) return;
   try{
     var t0 = ctx.currentTime + 0.01, d = dur || 0.12;
-    /* phone speakers need a firmer level than desktop; soft attack
-       avoids clicks, exponential tail keeps it gentle */
-    var peak = Math.min(0.22, (gain || 0.05) * 2.6);
+    var peak = Math.min(0.3, (gain || 0.05) * 3.2);
     var o = ctx.createOscillator(), g = ctx.createGain();
     o.type = 'triangle'; o.frequency.value = freq || 660;
     g.gain.setValueAtTime(0.0001, t0);
@@ -573,9 +653,18 @@ function blip(freq, dur, gain){
     o.start(t0); o.stop(t0 + d + 0.02);
   }catch(e){}
 }
-function sndOpen(){ blip(520,.14,.05); setTimeout(function(){blip(780,.16,.045);},90); }
-function sndClose(){ blip(720,.12,.04); setTimeout(function(){blip(470,.15,.04);},80); }
-function sndTap(){ blip(880,.07,.03); }
+function blipFallback(name){
+  if(name==='entry'){ blip(659,.3,.07); setTimeout(function(){blip(880,.35,.07);},140); }
+  else if(name==='open'){ blip(520,.16,.06); setTimeout(function(){blip(784,.2,.06);},90); }
+  else if(name==='close'){ blip(740,.14,.05); setTimeout(function(){blip(494,.2,.05);},80); }
+  else if(name==='knock'){ blip(165,.12,.1); setTimeout(function(){blip(150,.12,.09);},170); }
+  else if(name==='lamp'){ blip(1568,.1,.05); }
+  else if(name==='curtain'){ blip(392,.18,.03); }
+  else blip(988,.09,.05);
+}
+function sndOpen(){ playSound('open'); }
+function sndClose(){ playSound('close'); }
+function sndTap(){ playSound('tap'); }
 
 /* ================= icons ================= */
 var ICON = {
@@ -947,15 +1036,21 @@ function renderChrome(){
   themeBtn.setAttribute('aria-label', rtl ? 'التبديل بين الوضع الفاتح والمعتم' : 'Switch light / dark theme');
   var soundBtn = document.getElementById('soundBtn');
   soundBtn.innerHTML = state.sound ? ICON.soundOn : ICON.soundOff;
-  soundBtn.setAttribute('aria-label', rtl ? 'تشغيل الصوت أو كتمه' : 'Toggle sound');
+  soundBtn.setAttribute('aria-label', state.sound
+    ? (rtl ? 'الصوت يعمل — اضغط للكتم' : 'Sound on — tap to mute')
+    : (rtl ? 'الصوت مكتوم — اضغط للتشغيل' : 'Sound muted — tap to turn on'));
   soundBtn.setAttribute('aria-pressed', state.sound ? 'true' : 'false');
+  document.getElementById('panLeft').setAttribute('aria-label', rtl ? 'النظر إلى اليسار' : 'Look left');
+  document.getElementById('panRight').setAttribute('aria-label', rtl ? 'النظر إلى اليمين' : 'Look right');
+  var ver = (D.meta && D.meta.osVersion) || '1.2';
+  document.getElementById('versionChip').textContent = 'CV Room v' + ver;
   var curtainKeyBtn = document.getElementById('curtainKeyBtn');
   curtainKeyBtn.innerHTML = ICON.curtain;
   curtainKeyBtn.setAttribute('aria-label', uiText('curtainAria',
     'اسحب الستارة — الأسهم للإغلاق أو الفتح، وEnter للتبديل',
     'Drag the curtain — arrow keys close or open, Enter toggles'));
   document.getElementById('screenName').textContent = t(D.meta.name);
-  document.getElementById('screenRole').textContent = t(D.meta.role);
+  document.getElementById('screenRole').textContent = t(D.meta.role) + ' · v' + ((D.meta && D.meta.osVersion) || '1.2');
   document.getElementById('searchInput').placeholder = t(D.ui.searchPlaceholder);
   document.getElementById('backBtn').innerHTML =
     '<span style="display:inline-flex;transform:scaleX(' + (rtl?-1:1) + ')">' +
@@ -1030,7 +1125,10 @@ document.getElementById('soundBtn').addEventListener('click', function(){
   var sb = document.getElementById('soundBtn');
   sb.innerHTML = state.sound ? ICON.soundOn : ICON.soundOff;
   sb.setAttribute('aria-pressed', state.sound ? 'true' : 'false');
-  sndTap();
+  sb.setAttribute('aria-label', state.sound
+    ? (state.lang==='ar' ? 'الصوت يعمل — اضغط للكتم' : 'Sound on — tap to mute')
+    : (state.lang==='ar' ? 'الصوت مكتوم — اضغط للتشغيل' : 'Sound muted — tap to turn on'));
+  if(state.sound){ soundUnlocked = false; sndTap(); } /* confirm audibly when turning on */
 });
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function(){
   if(state.theme==='system') applyTheme();
@@ -1123,7 +1221,7 @@ document.addEventListener('keydown', function(ev){
 var doorEntered = false, doorOpening = false, lastDoorTap = 0;
 function knockDoor(){
   if(doorEntered || doorOpening) return;
-  blip(175,.09,.09); setTimeout(function(){ blip(155,.1,.08); },130);
+  playSound('knock');
   var btn=document.getElementById('doorBtn'), hint=document.getElementById('doorHint');
   btn.classList.remove('knock'); hint.classList.remove('pulse');
   void btn.offsetWidth;
@@ -1133,9 +1231,7 @@ function openDoor(){
   if(doorEntered || doorOpening) return;
   doorOpening = true;
   var scene=document.getElementById('doorScene');
-  blip(240,.16,.06);
-  setTimeout(function(){ blip(520,.18,.05); }, reduced?0:320);
-  setTimeout(function(){ sndOpen(); }, reduced?60:620);
+  playSound('entry'); /* audible chime the moment the door opens */
   scene.classList.add('opening');
   setTimeout(function(){
     doorEntered = true;
@@ -2279,7 +2375,7 @@ function initRoom(){
     if(!lamps[name]) return;
     lamps[name].on=!lamps[name].on;
     applyLamp(name);
-    blip(lamps[name].on?1250:820,.06,.045);
+    playSound('lamp');
     if(window.__syncLampButton) window.__syncLampButton(name, lamps[name].on);
   };
 
@@ -2304,29 +2400,46 @@ function initRoom(){
   };
   window.__roomSetTheme(effectiveTheme());
 
-  /* ---- camera: limited horizontal pan only ----
-     Portrait phones get a wider frame (broader FOV in resize(), a step
-     further back, wider pan range) so the room reads like desktop and
-     one easy swipe reaches the bookshelf and the art/window side.
-     HOME/PAN_RANGE are recomputed when the phone rotates (resize()). */
-  function homeFor(isPortrait){
-    return isPortrait
-      ? { theta:0.04, phi:1.38, radius:9.3, tx:-0.1, ty:1.26, tz:-1.3 }
-      : { theta:0.12, phi:1.36, radius:7.1, tx:0, ty:1.22, tz:-1.25 };
+  /* ---- camera: limited horizontal pan only, whole room in frame ----
+     The home framing is auto-fit from the screen aspect: distance and
+     FOV are solved so BOTH extremes of the room — the green curtain /
+     window on the left wall and the bookshelf on the right — are inside
+     the initial view on a portrait phone (390x844, 360x740), in
+     landscape, and on desktop, with no panning needed to find them.
+     Panning/zoom then remain for closer exploration. Recomputed on
+     every resize/rotation, preserving relative pan and zoom. */
+  function fitHome(aspect){
+    /* closer + wider on portrait phones so the room fills the tall
+       screen (floor to ceiling) instead of floating as a thin strip */
+    var radius = aspect < 1
+      ? Math.max(8.6, Math.min(9.6, 11.6 - aspect*3.4))
+      : Math.max(7.4, Math.min(8.6, 9.8 - aspect*1.6));
+    var tx = aspect < 1 ? -0.62 : -0.35;
+    var phi = aspect < 1 ? 1.46 : 1.40;
+    var ty = 1.35, tz = -1.3;
+    var camZ = tz + radius*Math.sin(phi);
+    /* curtain near edge (-4.47, z 0.67) and bookshelf right edge
+       (4.30, z -2.96), with a 7% margin inside the frame */
+    var need = Math.max(Math.abs(-4.47-tx)/(camZ-0.67),
+                        Math.abs(4.30-tx)/(camZ+2.96)) * 1.07;
+    var fov = 2*Math.atan(need/aspect)*180/Math.PI;
+    fov = Math.max(42, Math.min(104, fov));
+    return { theta:0, phi:phi, radius:radius, tx:tx, ty:ty, tz:tz, fov:fov };
   }
   var portrait = window.innerWidth < window.innerHeight;
-  var HOME = homeFor(portrait);
-  var PAN_RANGE = portrait ? 1.05 : 0.7;
+  var HOME = fitHome(window.innerWidth/Math.max(1,window.innerHeight));
+  var PAN_RANGE = portrait ? 1.5 : 1.1;
   var view = { theta:HOME.theta, phi:HOME.phi, radius:HOME.radius, tx:HOME.tx, ty:HOME.ty, tz:HOME.tz };
   var goal = { theta:view.theta, phi:view.phi, radius:view.radius, tx:view.tx, ty:view.ty, tz:view.tz };
   var flying = null, returnView = null;
-  var ZOOM_MIN=0.68, ZOOM_MAX=1.05; /* a little zoom only, never to the void */
+  var ZOOM_MIN=0.5, ZOOM_MAX=1.08; /* closer exploration, never to the void */
   function clampZoom(){
     goal.radius=Math.max(HOME.radius*ZOOM_MIN,Math.min(HOME.radius*ZOOM_MAX,goal.radius));
   }
   function clampPan(){
     clampZoom();
-    var range=PAN_RANGE*Math.min(1,HOME.radius/goal.radius);
+    /* zoomed in, the pan range grows so both extremes stay reachable */
+    var range=PAN_RANGE*Math.max(0.75,Math.min(1.9,HOME.radius/goal.radius));
     goal.tx=Math.max(HOME.tx-range,Math.min(HOME.tx+range,goal.tx));
     goal.theta=HOME.theta; goal.phi=HOME.phi;
     goal.ty=HOME.ty; goal.tz=HOME.tz;
@@ -2340,7 +2453,7 @@ function initRoom(){
   }
   function homeWithPan(){
     var radius=Math.max(HOME.radius*ZOOM_MIN,Math.min(HOME.radius*ZOOM_MAX,goal.radius));
-    var range=PAN_RANGE*Math.min(1,HOME.radius/radius);
+    var range=PAN_RANGE*Math.max(0.75,Math.min(1.9,HOME.radius/radius));
     return { theta:HOME.theta, phi:HOME.phi, radius:radius,
              tx:Math.max(HOME.tx-range,Math.min(HOME.tx+range,goal.tx)),
              ty:HOME.ty, tz:HOME.tz };
@@ -2392,10 +2505,10 @@ function initRoom(){
   }
   function applyPan(px){
     var before=goal.tx;
-    goal.tx-=px*worldPerPixel()*0.95; clampPan();
+    goal.tx-=px*worldPerPixel(); clampPan(); /* room follows the finger 1:1 */
     var now=performance.now(), dt=(now-lastPanT)/1000;
     if(dt>0.008 && dt<0.25){
-      panVelocity=panVelocity*0.6+((goal.tx-before)/dt)*0.4;
+      panVelocity=Math.max(-5,Math.min(5,panVelocity*0.55+((goal.tx-before)/dt)*0.45));
     }
     lastPanT=now;
   }
@@ -2496,6 +2609,7 @@ function initRoom(){
       var totalDx=ev.clientX-downPos.x;
       if(!panning && Math.abs(totalDx)>6){
         panning=true; moved=true;
+        if(Math.abs(totalDx)>24) document.body.classList.add('swiped');
         applyPan(totalDx); /* catch up the threshold distance: no dead zone */
         tooltip.classList.remove('on');
       }else if(panning){
@@ -2514,10 +2628,10 @@ function initRoom(){
       if(curtainDrag.dragged){
         /* settle: snap shut/open near the ends, rest where left between */
         cp.target = cp.amount>0.78 ? 1 : (cp.amount<0.22 ? 0 : cp.amount);
-        sndTap();
+        playSound('curtain');
       }else if(wasClick && !state.computerOpen){
         cp.target = cp.amount>0.5 ? 0 : 1; /* a tap toggles this panel */
-        sndTap();
+        playSound('curtain');
       }
       curtainDrag=null;
     }
@@ -2525,7 +2639,7 @@ function initRoom(){
       stage.classList.remove('dragging'); multiTouch=false;
       /* release glide: only after a real pan, never on tap/cancel */
       if(!(panning && ev.type==='pointerup' && !reduced &&
-           performance.now()-lastPanT<90 && Math.abs(panVelocity)>0.25)) panVelocity=0;
+           performance.now()-lastPanT<120 && Math.abs(panVelocity)>0.18)) panVelocity=0;
       panning=false;
     }
     if(wasClick && !state.computerOpen){
@@ -2559,28 +2673,41 @@ function initRoom(){
     else if(ev.key==='Enter'||ev.key===' '){ openComputer('about','computer'); ev.preventDefault(); }
   });
 
+  /* touch edge arrows: nudge the view toward the curtain / bookshelf;
+     they disappear for good after the first successful swipe */
+  [['panLeft',-1],['panRight',1]].forEach(function(cfg){
+    var b=document.getElementById(cfg[0]);
+    if(!b) return;
+    b.addEventListener('click',function(){
+      if(state.computerOpen || document.body.classList.contains('not-entered')) return;
+      flying=null; panVelocity=0;
+      goal.tx+=cfg[1]*PAN_RANGE*0.55; clampPan(); sndTap();
+    });
+  });
+
   /* ---- resize / rotation ----
      Rotating the phone swaps the home framing (portrait wide view <->
      landscape full room) while keeping the relative pan and zoom, so
      neither orientation inherits the other's cramped camera. */
   function resize(){
-    var w=window.innerWidth, h=window.innerHeight;
+    var w=window.innerWidth, h=Math.max(1,window.innerHeight);
     renderer.setSize(w,h);
     camera.aspect=w/h;
-    camera.fov = camera.aspect<0.8 ? 66 : (camera.aspect<1.2 ? 54 : 46);
+    var frac=PAN_RANGE?Math.max(-1.6,Math.min(1.6,(goal.tx-HOME.tx)/PAN_RANGE)):0;
+    var zoomFrac=Math.max(ZOOM_MIN,Math.min(ZOOM_MAX,goal.radius/HOME.radius));
+    portrait = w<h;
+    HOME=fitHome(camera.aspect);
+    PAN_RANGE=portrait?1.5:1.1;
+    camera.fov=HOME.fov;
     camera.updateProjectionMatrix();
-    var nowPortrait = w<h;
-    if(nowPortrait!==portrait){
-      var frac=PAN_RANGE?Math.max(-1,Math.min(1,(goal.tx-HOME.tx)/PAN_RANGE)):0;
-      var zoomFrac=Math.max(ZOOM_MIN,Math.min(ZOOM_MAX,goal.radius/HOME.radius));
-      portrait=nowPortrait; HOME=homeFor(portrait); PAN_RANGE=portrait?1.05:0.7;
-      panVelocity=0;
-      var framed={ theta:HOME.theta, phi:HOME.phi, radius:HOME.radius*zoomFrac,
-                   tx:HOME.tx+frac*PAN_RANGE, ty:HOME.ty, tz:HOME.tz };
-      if(returnView) returnView=framed;
-      if(!flying && !state.computerOpen && !returnView){
-        ['theta','phi','radius','tx','ty','tz'].forEach(function(k){ goal[k]=framed[k]; view[k]=framed[k]; });
-      }
+    panVelocity=0;
+    var framed={ theta:HOME.theta, phi:HOME.phi, radius:HOME.radius*zoomFrac,
+                 tx:HOME.tx+frac*PAN_RANGE, ty:HOME.ty, tz:HOME.tz };
+    if(returnView) returnView=framed;
+    if(!flying && !state.computerOpen && !returnView){
+      ['theta','phi','radius','tx','ty','tz'].forEach(function(k){ goal[k]=framed[k]; view[k]=framed[k]; });
+      clampPan();
+      ['theta','phi','radius','tx','ty','tz'].forEach(function(k){ view[k]=goal[k]; });
     }
   }
   window.addEventListener('resize',resize);
@@ -2618,7 +2745,7 @@ function initRoom(){
       var beforeTx=goal.tx;
       goal.tx+=panVelocity*dt; clampPan();
       if(goal.tx===beforeTx) panVelocity=0; /* resting against the pan limit */
-      panVelocity*=Math.exp(-dt*3.2);
+      panVelocity*=Math.exp(-dt*2.3); /* strong but controlled glide */
       if(Math.abs(panVelocity)<0.02) panVelocity=0;
     }
     if(flying){
